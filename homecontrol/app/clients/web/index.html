@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Home reliability | HomeControl</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead"><div class="shell">HomeControl <span> / Home Assistant</span></div></header>
+  <main class="shell">
+    <section class="heading">
+      <h1>Home reliability</h1>
+      <p id="range"></p>
+    </section>
+    <form id="controls">
+      <label>History
+        <select id="period"><option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option>
+          <option value="14">Last 14 days</option><option value="30">Last 30 days</option></select>
+      </label>
+      <label>Change time <span>(optional)</span><input id="marker" type="datetime-local"></label>
+      <button type="submit">Update report</button>
+    </form>
+    <p id="status" role="status">Loading history…</p>
+    <section id="summary" aria-label="Overview" hidden></section>
+    <div id="report" class="report" hidden>
+      <section class="devices" aria-labelledby="devices-title">
+        <h2 id="devices-title">Devices</h2>
+        <p class="muted">Ranked by observed availability</p>
+        <div id="devices"></div>
+      </section>
+      <section id="details" aria-labelledby="device-title"></section>
+    </div>
+  </main>
+</body>
+</html>

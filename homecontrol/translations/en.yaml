@@ -1,0 +1,4 @@
+configuration:
+  retention_days:
+    name: Days of history
+    description: How many days of availability history to keep (1–3650). Older history is deleted.
