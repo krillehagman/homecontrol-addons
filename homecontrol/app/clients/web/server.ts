@@ -18,11 +18,17 @@ const assets = new Map([
 const validDate = (value: string | null) => value && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)
   ? Date.parse(value) : NaN;
 
+/** HA_SWITCHED_LIGHTS: entity IDs of lights a wall switch cuts, separated by commas or spaces. */
+export function switchedFromEnv(value = process.env.HA_SWITCHED_LIGHTS ?? "") {
+  return value.split(/[\s,]+/).filter(id => /^[a-z_]+\.[a-z0-9_]+$/.test(id));
+}
+
 function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(value));
 }
 
-export function reportServer(history: History, token: string | null, { maxDays = 30, clock = Date.now } = {}) {
+export function reportServer(history: History, token: string | null,
+  { maxDays = 30, clock = Date.now, switched = switchedFromEnv() }: { maxDays?: number; clock?: () => number; switched?: readonly string[] } = {}) {
   if (token !== null && (token.length < 24 || /[\r\n]/.test(token))) throw new Error("The report password must be at least 24 characters");
   const ingress = token === null;
   const credentials = ingress ? [] : [Buffer.from("Basic " + Buffer.from("report:" + token).toString("base64")), Buffer.from("Bearer " + token)];
@@ -87,7 +93,7 @@ export function reportServer(history: History, token: string | null, { maxDays =
     }
     if (source !== history.sourceId) return json(res, 404, { error: "Source not found." });
     try {
-      const report = makeReport(history, from, to, { now, deviceId, entityId, marker });
+      const report = makeReport(history, from, to, { now, deviceId, entityId, marker, switched });
       return report ? json(res, 200, report) : json(res, 404, { error: "Device or entity not found." });
     } catch {
       return json(res, 503, { error: "History is temporarily unavailable. Check that the recorder is running." });

@@ -73,6 +73,8 @@ function groupEvents(events: Event[]) {
 
 export function makeReport(history: History, from: number, to: number, opts: {
   now?: number; deviceId?: string; entityId?: string; marker?: number;
+  /** Entity IDs of lights a wall switch cuts: their outages are the switch, not dropouts. */
+  switched?: readonly string[];
 } = {}) {
   const now = opts.now ?? Date.now();
   from = whole(from);
@@ -85,11 +87,18 @@ export function makeReport(history: History, from: number, to: number, opts: {
     // A trailing gap cannot establish that an outage continued to the end of the window.
     if (device.gaps?.some(gap => Date.parse(gap.end) === to)) device.onlineNow = true;
   }
-  // Diagnose the source as a whole before selecting a device so shared causes stay visible.
-  const findings = diagnose(input);
-  const results = new Map(findings.devices.map(item => [item.id, item]));
-  const fixtures = new Map(input.devices.map(item => [item.id, item]));
   const groups = groupEvents(recorded.events);
+  // Lights a wall switch cuts are diagnosed on their own, so their outages join no shared dropout or bridge.
+  const switchedEntities = new Set(opts.switched ?? []);
+  const switchedKeys = new Set([...groups].filter(([, events]) => events.some(event => switchedEntities.has(event.entityId)))
+    .map(([id]) => id));
+  const counted = input.devices.filter(device => !switchedKeys.has(device.id));
+  const cut = input.devices.filter(device => switchedKeys.has(device.id)).map(({ bridge: _, ...device }) => device);
+  // Diagnose the source as a whole before selecting a device so shared causes stay visible.
+  const findings = diagnose({ ...input, devices: counted });
+  const results = new Map([...findings.devices, ...(cut.length ? diagnose({ ...input, devices: cut }).devices : [])]
+    .map(item => [item.id, item]));
+  const fixtures = new Map(input.devices.map(item => [item.id, item]));
   const current = history.read(whole(now), now + 1);
   const currentByEntity = new Map(current.events.map(event => [event.entityId, event]));
   const currentGroups = groupEvents([...currentByEntity.values()]);
@@ -125,19 +134,27 @@ export function makeReport(history: History, from: number, to: number, opts: {
     const availability: Availability = !fresh || latest.length === 0 ? "unknown" :
       latest.some(event => event.availability === "available") ? "available" :
         latest.every(event => event.availability === "unavailable") ? "unavailable" : "unknown";
-    return { id, deviceId: [...members.values()].some(event => event.deviceId === id) ? id : null,
+    const switchedOff = switchedKeys.has(id) || [...members.keys()].some(entityId => switchedEntities.has(entityId));
+    return { id, deviceId: [...members.values()].some(event => event.deviceId === id) ? id : null, switchedOff,
       bridgeDeviceId: sourceFixture?.bridge ?? null, entities,
       current: { availability, freshness: fresh && latest.some(event => event.origin !== "coverage_gap") ? "fresh" : "stale",
         lastConfirmedAt: latest.length && current.confirmed !== null ? iso(current.confirmed) : null },
       coverage: { knownSeconds: known(intervals, from, to),
         gaps: nonAvailable.filter(item => item.availability === "unknown").map(item => ({ from: iso(item.start), to: iso(item.end) })) },
       timeline: display,
-      finding: result ? { result, evidenceEventIds: [...evidence], nextStep: nextStep(result.cause.kind) } : null,
+      bridgeLabel: null as string | null,
+      behind: null as { deviceIds: string[]; outagesWithThem: number } | null,
+      finding: result ? switchedOff ? { result, evidenceEventIds: [...evidence], cause: { kind: "switchedOff" }, countedDropouts: 0,
+        nextStep: "Marked as cut by a wall switch in the add-on’s options. Its outages are the switch being off, so they are not counted." } :
+        { result, evidenceEventIds: [...evidence], nextStep: nextStep(result.cause.kind),
+          cause: result.cause as { kind: string }, countedDropouts: result.dropouts } : null,
       comparison: marker === undefined ? null : comparison(intervals, marker, from, to, result?.fixOutcome),
     };
   });
-  devices.sort((a, b) => (a.finding?.result.onlineFraction ?? Infinity) - (b.finding?.result.onlineFraction ?? Infinity) ||
+  devices.sort((a, b) => Number(a.switchedOff) - Number(b.switchedOff) ||
+    (a.finding?.result.onlineFraction ?? Infinity) - (b.finding?.result.onlineFraction ?? Infinity) ||
     (b.finding?.result.dropouts ?? 0) - (a.finding?.result.dropouts ?? 0) || a.id.localeCompare(b.id));
+  groupBehindBridges(devices, results, fixtures, groups);
   const covered = devices.flatMap(item => item.timeline.filter(segment => segment.availability !== "unknown")
     .map(segment => [Date.parse(segment.from), Date.parse(segment.to)] as const)).sort((a, b) => a[0] - b[0]);
   let through = from;
@@ -146,8 +163,61 @@ export function makeReport(history: History, from: number, to: number, opts: {
     knownSeconds += Math.max(0, end - Math.max(through, start)) / 1000;
     through = Math.max(through, end);
   }
+  const confirmedDropouts = devices.reduce((sum, device) => sum + (device.finding?.countedDropouts ?? 0), 0);
   return { sourceId: history.sourceId, generatedAt: iso(now), window: { from: iso(from), to: iso(to) },
-    coverage: { knownSeconds }, devices, shared: findings.shared };
+    coverage: { knownSeconds }, summary: { confirmedDropouts }, devices, shared: findings.shared };
+}
+
+type ReportDevice = { id: string; switchedOff: boolean; bridgeDeviceId: string | null; bridgeLabel: string | null;
+  behind: { deviceIds: string[]; outagesWithThem: number } | null;
+  finding: { result: Result; nextStep: string; cause: { kind: string }; countedDropouts: number } | null };
+
+// A bridge outage takes every device behind it along. The diagnostic gives each of them `withBridge`, and the bridge
+// `withOthers` (its own devices are the others). The report counts such an outage once, under the bridge, says so on
+// the bridge, and puts the devices behind it right after it. The diagnostic result itself is left as it is.
+function groupBehindBridges(devices: ReportDevice[], results: Map<string, Result>, fixtures: Map<string, Device>,
+  groups: Map<string, Event[]>) {
+  const near = 180_000;
+  const outagesOf = (id: string) => (results.get(id)?.outages ?? []).filter(item => !item.partial)
+    .map(item => ({ start: Date.parse(item.start), end: Date.parse(item.end) }));
+  const overlaps = (outage: { start: number }, list: { start: number; end: number }[]) =>
+    list.some(other => other.start <= outage.start + near && other.end >= outage.start - near);
+  const label = (id: string) => groups.get(id)?.find(event => event.label)?.label ?? null;
+  for (const device of devices) {
+    const bridge = device.bridgeDeviceId;
+    if (!bridge) continue;
+    device.bridgeLabel = label(bridge);
+    if (!device.finding || device.switchedOff) continue;
+    const bridgeOutages = outagesOf(bridge);
+    const withBridge = outagesOf(device.id).filter(outage => overlaps(outage, bridgeOutages)).length;
+    device.finding.countedDropouts = Math.max(0, device.finding.result.dropouts - withBridge);
+  }
+  for (const device of devices) {
+    const behind = [...fixtures.values()].filter(item => item.bridge === device.id && !devices.some(other =>
+      other.id === item.id && other.switchedOff)).map(item => item.id).sort();
+    if (!behind.length) continue;
+    const own = outagesOf(device.id);
+    const outagesWithThem = own.filter(outage => behind.some(id => overlaps(outage, outagesOf(id)))).length;
+    device.behind = { deviceIds: behind, outagesWithThem };
+    const finding = device.finding;
+    if (finding && outagesWithThem > 0 && outagesWithThem >= own.length * 0.6 &&
+        (finding.result.cause.kind === "withOthers" || finding.result.cause.kind === "unclear")) {
+      finding.cause = { kind: "bridgeDown" };
+      finding.nextStep = "Check this bridge’s power and network. The " + behind.length +
+        (behind.length === 1 ? " device behind it" : " devices behind it") + " went offline with it" +
+        (outagesWithThem === 1 ? "." : ", " + outagesWithThem + " times.");
+    }
+  }
+  // Each bridge's devices follow it, in their own ranking order.
+  const present = new Set(devices.map(device => device.id));
+  const ordered: ReportDevice[] = [];
+  const place = (device: ReportDevice) => {
+    ordered.push(device);
+    for (const child of devices) if (child.bridgeDeviceId === device.id && child.id !== device.id && !child.switchedOff) place(child);
+  };
+  // Lights cut at a wall switch stay at the end, even behind a bridge.
+  for (const device of devices) if (!device.bridgeDeviceId || !present.has(device.bridgeDeviceId) || device.switchedOff) place(device);
+  devices.splice(0, devices.length, ...ordered);
 }
 
 function keyForEntity(id: string, events: Event[], current: Map<string, Event>) {

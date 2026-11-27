@@ -49,6 +49,8 @@ form button { color: white; background: var(--accent); border: 0; padding-inline
 .device span:last-child { font-size: .85rem; color: var(--muted); grid-column: 1 / -1; }
 .device:hover, .device[aria-pressed="true"] { background: var(--accent-soft); border-color: #b9d9c9; }
 .device strong { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.device.behind { margin-left: 18px; width: calc(100% - 18px); border-left: 2px solid var(--line); }
+.device.switched strong { color: var(--muted); font-weight: 600; }
 #details > section { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 15px; }
 #details h2, #details p { overflow-wrap: anywhere; }
 #details h3 + p, #details p + p { margin-top: 7px; }

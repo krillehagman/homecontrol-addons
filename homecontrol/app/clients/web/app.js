@@ -17,6 +17,8 @@ function likelyCause(cause, dropouts) {
   switch (cause?.kind) {
     case "offlineNow": return "The device was still unavailable at the end of the measured history.";
     case "withBridge": return "Several outages overlapped with outages at the upstream bridge.";
+    case "switchedOff": return "This light is marked as cut by a wall switch. It goes unavailable whenever the switch is off.";
+    case "bridgeDown": return "When this bridge went offline, the devices behind it went offline with it.";
     case "withOthers": return "Several outages began around the same time as other devices dropped out.";
     case "lowBattery": return "Several outages occurred when the measured battery was low.";
     case "sameHours": return "Most outages started within the same time of day.";
@@ -27,7 +29,7 @@ function likelyCause(cause, dropouts) {
 
 const metrics = data => [
   [data.devices.length, "Devices in view"],
-  [data.devices.reduce((n, device) => n + (device.finding?.result.dropouts ?? 0), 0), "Confirmed dropouts"],
+  [data.summary?.confirmedDropouts ?? data.devices.reduce((n, device) => n + (device.finding?.result.dropouts ?? 0), 0), "Confirmed dropouts"],
   [duration(data.coverage.knownSeconds), "Time with coverage"],
 ];
 
@@ -74,8 +76,11 @@ function showDetail(device) {
   const findings = element("section");
   findings.append(element("h3", "What the evidence suggests"));
   if (result) {
-    findings.append(element("p", likelyCause(result.cause, result.dropouts)), element("p", device.finding.nextStep, "muted"));
-    if (device.bridgeDeviceId) findings.append(element("p", "Upstream bridge: " + device.bridgeDeviceId, "muted"));
+    findings.append(element("p", likelyCause(device.finding.cause ?? result.cause, result.dropouts)), element("p", device.finding.nextStep, "muted"));
+    if (device.bridgeDeviceId) findings.append(element("p", "Upstream bridge: " + (device.bridgeLabel || device.bridgeDeviceId), "muted"));
+    const withBridge = result.dropouts - (device.finding.countedDropouts ?? result.dropouts);
+    if (withBridge > 0) findings.append(element("p", withBridge + (withBridge === 1 ? " outage was" : " outages were") +
+      " the bridge going offline, so " + (withBridge === 1 ? "it is" : "they are") + " counted once, under the bridge.", "muted"));
   } else {
     findings.append(element("p", "Not enough data yet. Availability will appear when the recorder has observations in this window."));
   }
@@ -99,6 +104,16 @@ function showDetail(device) {
   detail.append(compare);
 }
 
+function dropoutText(device) {
+  const { result, countedDropouts = result.dropouts } = device.finding;
+  if (device.switchedOff) return "Cut by a wall switch · " + result.outages.length + (result.outages.length === 1 ? " time off" : " times off") + ", not counted";
+  const own = countedDropouts + (countedDropouts === 1 ? " dropout" : " dropouts");
+  const withBridge = result.dropouts - countedDropouts;
+  const parts = [withBridge > 0 ? (countedDropouts ? own + " · " : "") + withBridge + " with its bridge" : own];
+  if (device.behind?.outagesWithThem) parts.push(device.behind.deviceIds.length + " devices behind it");
+  return parts.join(" · ");
+}
+
 let selected;
 function render(data) {
   const devices = byId("devices");
@@ -115,12 +130,13 @@ function render(data) {
   byId("report").hidden = data.devices.length === 0;
   byId("status").textContent = data.devices.length ? "" : "Not enough data yet. Check the recorder or choose a wider history window.";
   for (const device of data.devices) {
-    const button = element("button", undefined, "device");
+    const behindBridge = device.bridgeDeviceId && data.devices.some(other => other.id === device.bridgeDeviceId);
+    const button = element("button", undefined, device.switchedOff ? "device switched" : behindBridge ? "device behind" : "device");
     button.type = "button";
     button.setAttribute("aria-pressed", String(device.id === selected));
     const result = device.finding?.result;
     button.append(element("span", title(device)), element("strong", percent(result?.onlineFraction)),
-      element("span", result ? result.dropouts + (result.dropouts === 1 ? " dropout" : " dropouts") : "Not enough data"));
+      element("span", result ? dropoutText(device) : "Not enough data"));
     button.addEventListener("click", () => {
       selected = device.id;
       for (const item of devices.children) item.setAttribute("aria-pressed", String(item === button));

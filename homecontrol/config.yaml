@@ -1,5 +1,5 @@
 name: Home Control reliability recorder
-version: "0.2.0"
+version: "0.3.0"
 slug: homecontrol
 description: Records which devices drop offline, for the Home Control reliability report. Read-only.
 url: https://github.com/krillehagman/homecontrol-addons
@@ -21,5 +21,8 @@ panel_title: Home Control reliability
 panel_icon: mdi:chart-timeline-variant
 options:
   retention_days: 30
+  switched_lights: []
 schema:
   retention_days: int(1,3650)
+  switched_lights:
+    - match(^[a-z_]+\.[a-z0-9_]+$)

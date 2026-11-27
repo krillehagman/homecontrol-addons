@@ -5,7 +5,7 @@ import { main } from "./core/home-assistant/main.ts";
 import { reportServer } from "./clients/web/server.ts";
 
 const data = process.env.ADDON_DATA ?? "/data";
-let options: { retention_days?: unknown } = {};
+let options: { retention_days?: unknown; switched_lights?: unknown } = {};
 try {
   options = JSON.parse(readFileSync(data + "/options.json", "utf8"));
 } catch (error) {
@@ -13,6 +13,7 @@ try {
 }
 process.env.HA_DATABASE ??= data + "/home-assistant.sqlite";
 process.env.HA_RETENTION_DAYS ??= String(options.retention_days ?? 30);
+if (Array.isArray(options.switched_lights)) process.env.HA_SWITCHED_LIGHTS ??= options.switched_lights.join(",");
 if (process.argv.length <= 2) process.argv.push("record");
 try {
   await main(async history => {

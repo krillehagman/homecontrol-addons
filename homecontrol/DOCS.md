@@ -13,6 +13,7 @@ The recorder watches Home Assistant's state changes and keeps a private history 
 | Option | Default | Meaning |
 |---|---|---|
 | `retention_days` | 30 | How many days of history to keep (1–3650). Older history is deleted. |
+| `switched_lights` | none | Lights whose power a wall or door switch cuts, by entity ID (`light.hall_lamp`). Such a light goes unavailable whenever the switch is off. The report still shows it, at the end of the list, but its outages aren't counted as dropouts and don't join other devices' shared dropouts. |
 
 ## Your data
 
