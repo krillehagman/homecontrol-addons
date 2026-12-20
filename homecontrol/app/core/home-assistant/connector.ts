@@ -1,9 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { type History, type Mapping, type Observation, noMapping } from "./history.ts";
+import { addonLabels, type History, type Mapping, type Observation, noMapping } from "./history.ts";
+import { identityOf } from "./markers.ts";
 
-type State = { entity_id: string; state: string; last_updated?: string; attributes?: { friendly_name?: string } };
-type Entity = { entity_id: string; device_id?: string; name?: string; original_name?: string };
-type Device = { id: string; via_device_id?: string };
+type State = { entity_id: string; state: string; last_updated?: string;
+  attributes?: { friendly_name?: string; device_class?: string; unit_of_measurement?: string } };
+type Entity = { entity_id: string; device_id?: string; name?: string; original_name?: string; labels?: unknown };
+type Device = { id: string; via_device_id?: string; name?: string | null; name_by_user?: string | null;
+  area_id?: string | null; sw_version?: string | null; labels?: unknown };
 type StateEvent = {
   event_type: string;
   time_fired?: string;
@@ -67,7 +70,10 @@ export async function session(options: Options): Promise<void> {
     let registryDirty = false;
     const entities = new Map<string, Entity>();
     const devices = new Map<string, Device>();
+    let entitiesLoaded = false;
+    let devicesLoaded = false;
     const snapshotTimes = new Map<string, number>();
+    const connectivitySensors = new Set<string>();
     const buffered: { event: StateEvent; receivedAt: number }[] = [];
     const replies = new Map<number, (message: Message) => void>();
 
@@ -104,6 +110,14 @@ export async function session(options: Options): Promise<void> {
       socket.send(JSON.stringify({ id: pendingPing, type: "ping" }));
       arm();
     }
+    // A device's connectivity binary_sensor says whether the device itself is reachable: cloud integrations such as
+    // Tado keep every entity available and report a radiator valve dropping off there (#214). Off is offline.
+    // An entity stays one for the session, even in a state without attributes.
+    function connectivity(id: string, state: State | null): 0 | 1 {
+      if (!id.startsWith("binary_sensor.") || !entities.get(id)?.device_id) return 0;
+      if (state?.attributes?.device_class === "connectivity") connectivitySensors.add(id);
+      return connectivitySensors.has(id) ? 1 : 0;
+    }
     function observe(id: string, state: State | null, receivedAt: number, sourceAt: number | null): Observation {
       const entity = entities.get(id);
       const deviceId = entity?.device_id || null;
@@ -112,8 +126,9 @@ export async function session(options: Options): Promise<void> {
         deviceId,
         bridgeId: deviceId ? devices.get(deviceId)?.via_device_id || null : null,
         label: entity?.name || state?.attributes?.friendly_name || entity?.original_name || null,
+        connectivity: connectivity(id, state),
       };
-      const availability = state?.state === "unavailable" ? "unavailable" :
+      const availability = state?.state === "unavailable" || (mapping.connectivity && state?.state === "off") ? "unavailable" :
         state && typeof state.state === "string" && state.state !== "unknown" ? "available" : "unknown";
       return { ...mapping, entityId: id, availability, receivedAt, sourceAt };
     }
@@ -128,6 +143,36 @@ export async function session(options: Options): Promise<void> {
       if (updated !== null && snapshotTime !== undefined && updated < snapshotTime) return;
       const at = Math.max(boundary, sourceAt !== null && sourceAt <= receivedAt ? sourceAt : receivedAt);
       history.change(observe(id, state, receivedAt, sourceAt), at);
+      battery(id, state, at);
+    }
+    // A device's battery level, for the automatic "batteries changed" marker (#213).
+    function battery(id: string, state: State | null, at: number) {
+      const deviceId = entities.get(id)?.device_id;
+      const level = Number(state?.state);
+      if (!deviceId || state?.attributes?.device_class !== "battery" || state.attributes.unit_of_measurement !== "%" ||
+          state.state === "" || !Number.isFinite(level)) return;
+      history.fact(deviceId, "battery", String(Math.round(level)), at);
+    }
+    // Firmware, name and area, and which devices are there: a change in them is a natural before and after (#213).
+    function deviceFacts(at: number) {
+      for (const device of devices.values()) {
+        history.fact(device.id, "present", "1", at);
+        const identity = identityOf(device);
+        if (identity) history.fact(device.id, "identity", identity, at);
+        if (device.sw_version) history.fact(device.id, "sw_version", device.sw_version, at);
+      }
+      for (const id of history.presentDevices()) if (!devices.has(id)) history.fact(id, "present", "0", at);
+    }
+    // The add-on's Home Assistant labels (#215), as the registries have them now. Adding or removing a label is a
+    // registry update, which starts a fresh synchronization, so the change applies without a restart. A registry
+    // that couldn't be read keeps the labels last seen.
+    function labels() {
+      const ours = (labels: unknown) => Array.isArray(labels) ?
+        labels.filter((label): label is string => typeof label === "string" && addonLabels.includes(label)) : [];
+      if (entitiesLoaded) history.setLabels("entity",
+        [...entities.values()].flatMap(entity => ours(entity.labels).map(label => ({ id: entity.entity_id, label }))));
+      if (devicesLoaded) history.setLabels("device",
+        [...devices.values()].flatMap(device => ours(device.labels).map(label => ({ id: device.id, label }))));
     }
     function snapshot(message: Message) {
       if (!message.success || !Array.isArray(message.result) || registryDirty) return finish();
@@ -142,6 +187,10 @@ export async function session(options: Options): Promise<void> {
         if (updated !== null) snapshotTimes.set(item.entity_id, updated);
       }
       history.snapshot(records.map(item => observe(item.entity_id, item, boundary, stamp(item.last_updated))), boundary);
+      // An empty device list is a registry that didn't load, not every device gone.
+      if (devices.size) deviceFacts(boundary);
+      for (const item of records) battery(item.entity_id, item, boundary);
+      labels();
       for (const { event, receivedAt } of buffered) applyState(event, receivedAt, true);
       buffered.length = 0;
       clearTimeout(deadline);
@@ -162,10 +211,12 @@ export async function session(options: Options): Promise<void> {
         read("config/entity_registry/list", reply => {
           if (reply.success && Array.isArray(reply.result)) {
             for (const entry of reply.result as Entity[]) if (entry && typeof entry.entity_id === "string") entities.set(entry.entity_id, entry);
+            entitiesLoaded = true;
           }
           read("config/device_registry/list", reply => {
             if (reply.success && Array.isArray(reply.result)) {
               for (const entry of reply.result as Device[]) if (entry && typeof entry.id === "string") devices.set(entry.id, entry);
+              devicesLoaded = true;
             }
             read("get_states", snapshot);
           });

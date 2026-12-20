@@ -1,5 +1,5 @@
 import type { Device, Input } from "../../prototypes/diagnostic-ts/src/diagnostic.ts";
-import type { Availability, Event, History } from "./history.ts";
+import { type Availability, type Event, type History, aggregate } from "./history.ts";
 
 const whole = (time: number) => Math.floor(time / 1000) * 1000;
 const iso = (time: number) => new Date(time).toISOString().replace(".000Z", "Z");
@@ -12,15 +12,6 @@ type Group = {
   gapFrom: number | null;
   stateBefore?: boolean;
 };
-
-function aggregate(members: Map<string, Event>): Availability {
-  let unknown = members.size === 0;
-  for (const event of members.values()) {
-    if (event.availability === "available") return "available";
-    if (event.availability === "unknown") unknown = true;
-  }
-  return unknown ? "unknown" : "unavailable";
-}
 
 export function fixture(history: History, start: number, end: number): Input {
   if (!Number.isFinite(start) || !Number.isFinite(end)) throw new Error("Invalid export time");
@@ -70,7 +61,7 @@ export function fixtureFromHistory(history: ReturnType<History["read"]>, start: 
       touched.set(current, observedChange || (touched.get(current) ?? false));
     }
     for (const [item, observedChange] of touched) {
-      const next = aggregate(item.members);
+      const next = aggregate(item.members.values());
       const previous = item.state;
       item.state = next;
       if (at < windowStart) {

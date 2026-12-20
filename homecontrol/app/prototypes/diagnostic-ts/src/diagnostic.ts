@@ -4,6 +4,8 @@ export type Device = {
   id: string; bridge?: string | null; stateBefore?: boolean | null; onlineNow: boolean;
   samples: Sample[]; battery?: Battery[] | null; fix?: { date: string; note: string } | null;
   gaps?: Interval[] | null;
+  /** A light, or a plug that powers one: only those are asked "is it on a wall switch?" (#166). */
+  light?: boolean | null;
 };
 export type Input = { description: string; now: string; windowStart: string; timeZone: string; devices: Device[] };
 type Interval = { start: string; end: string; partial?: boolean | null };
@@ -12,6 +14,7 @@ type FixOutcome = { before: number; after: number; dropoutsBefore: number; dropo
 type DeviceResult = {
   id: string; onlineFraction: number; dropouts: number; longestOutageSeconds: number;
   coveredFrom: string; outages: Interval[]; cause: Cause; fixOutcome?: FixOutcome; knownSeconds?: number;
+  wallSwitch?: { fromHour: number; toHour: number };
 };
 export type Output = { devices: DeviceResult[]; shared: { date: string; ids: string[] }[] };
 
@@ -146,6 +149,40 @@ function hourAt(timestamp: number, timeZone: string) {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", hourCycle: "h23" }).formatToParts(new Date(timestamp * 1000));
   return Number(parts.find(p => p.type === "hour")?.value);
 }
+function localParts(timestamp: number, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "numeric",
+    minute: "numeric", second: "numeric", hourCycle: "h23" }).formatToParts(new Date(timestamp * 1000));
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? "0";
+  return { day: get("year") + "-" + get("month") + "-" + get("day"),
+    seconds: Number(get("hour")) * 3600 + Number(get("minute")) * 60 + Number(get("second")) };
+}
+
+/**
+ * A light that goes out at about the same time most days and comes back by itself, while its bridge and the rest of
+ * the home stay up, is likely on a wall switch (#166): on at least 4 of the last 7 days, starting and ending within an
+ * hour of each other. Only asked, never applied. Same rule as HomeDiagnostics' WallSwitch.suggest.
+ */
+export function wallSwitch(outages: { start: number; end: number }[], bridgeOutages: { start: number; end: number }[],
+  sharedDates: number[], now: number, timeZone: string): { fromHour: number; toHour: number } | undefined {
+  const candidates = outages.filter(o => o.start >= now - 7 * 86400 && o.end < now &&
+    !bridgeOutages.some(b => b.start <= o.start + 180 && b.end >= o.start - 180) &&
+    !sharedDates.some(d => Math.abs(d - o.start) <= 180))
+    .map(o => ({ start: localParts(o.start, timeZone), end: localParts(o.end, timeZone) }));
+  const delta = (a: number, b: number) => ((a - b + 129600) % 86400) - 43200;
+  let best: { anchor: typeof candidates[number]; matching: typeof candidates; days: number } | undefined;
+  for (const anchor of candidates) {
+    const matching = candidates.filter(c => Math.abs(delta(c.start.seconds, anchor.start.seconds)) <= 3600 &&
+      Math.abs(delta(c.end.seconds, anchor.end.seconds)) <= 3600);
+    const days = new Set(matching.map(c => c.start.day)).size;
+    if (!best || days > best.days) best = { anchor, matching, days };
+  }
+  if (!best || best.days < 4) return undefined;
+  const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor((values.length - 1) / 2)];
+  const start = (best.anchor.start.seconds + median(best.matching.map(c => delta(c.start.seconds, best!.anchor.start.seconds))) + 86400) % 86400;
+  const end = (best.anchor.end.seconds + median(best.matching.map(c => delta(c.end.seconds, best!.anchor.end.seconds))) + 86400) % 86400;
+  return { fromHour: Math.floor(start / 3600), toHour: Math.ceil(end / 3600) % 24 };
+}
+
 function cause(device: Device, deviceOutages: { start: number; end: number }[], sharedDates: number[], bridgeOutages: { start: number; end: number }[], now: number, timeZone: string): Cause {
   if (!device.onlineNow && deviceOutages.length && now - deviceOutages[deviceOutages.length - 1].start >= 6 * 3600) {
     return { kind: "offlineNow", seconds: pct(now - deviceOutages[deviceOutages.length - 1].start) };
@@ -248,6 +285,10 @@ export function diagnose(input: Input): Output {
       if (outcome) entry.fixOutcome = outcome;
     }
     if (gapResult.gaps.length) entry.knownSeconds = pct(gapResult.knownSeconds);
+    if (device.light) {
+      const suggestion = wallSwitch(fullOutages, bridge, sharedDates.get(device.id) ?? [], now, input.timeZone);
+      if (suggestion) entry.wallSwitch = suggestion;
+    }
     return [entry];
   });
   return { devices: result, shared: shared.map(c => ({ date: iso(c.at), ids: [...c.ids].sort() })) };

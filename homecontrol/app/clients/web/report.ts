@@ -1,5 +1,6 @@
 import { fixtureFromHistory } from "../../core/home-assistant/export.ts";
-import type { Availability, Event, History } from "../../core/home-assistant/history.ts";
+import { type Availability, type Event, type History, aggregate, ignoreLabel, wallSwitchLabel } from "../../core/home-assistant/history.ts";
+import { type AutoMarker, autoMarkers } from "../../core/home-assistant/markers.ts";
 import { diagnose, type Device, type Output } from "../../prototypes/diagnostic-ts/src/diagnostic.ts";
 
 const day = 86_400_000;
@@ -79,19 +80,41 @@ export function makeReport(history: History, from: number, to: number, opts: {
   const now = opts.now ?? Date.now();
   from = whole(from);
   to = whole(to);
-  const recorded = history.read(from, to);
+  // Home Assistant labels (#215): `homecontrol_ignore` leaves a device, or one entity, out of the report altogether;
+  // `homecontrol_wall_switch` marks it as cut by a wall switch, like the add-on's option. As Home Assistant has them now.
+  const labelled = (label: string, scope: "device" | "entity") =>
+    new Set(history.labels().filter(item => item.label === label && item.scope === scope).map(item => item.id));
+  const ignoredDevices = labelled(ignoreLabel, "device");
+  const ignoredEntities = labelled(ignoreLabel, "entity");
+  const kept = (event: Event) => !ignoredEntities.has(event.entityId) && !(event.deviceId && ignoredDevices.has(event.deviceId));
+  const read = history.read(from, to);
+  const recorded = { ...read, events: read.events.filter(kept) };
   const input = fixtureFromHistory(recorded, from, to);
+  // Lights are asked "is it on a wall switch?" when they go out at the same hours most days (#166).
+  const lights = new Set(recorded.events.filter(event => event.entityId.startsWith("light.")).map(key));
+  for (const device of input.devices) if (lights.has(device.id)) device.light = true;
   const marker = opts.marker === undefined ? undefined : whole(opts.marker);
+  // Markers set by themselves (#213): firmware, paired again, batteries. Without a chosen time, a device is compared
+  // around its latest one in the window.
+  const automatic = new Map<string, AutoMarker[]>();
+  for (const item of autoMarkers(history.facts())) {
+    if (item.at < from || item.at >= to) continue;
+    automatic.set(item.deviceId, [...(automatic.get(item.deviceId) ?? []), { ...item, at: whole(item.at) }]);
+  }
+  const fixAt = (id: string) => marker ?? automatic.get(id)?.at(-1)?.at;
   for (const device of input.devices) {
-    if (marker !== undefined) device.fix = { date: iso(marker), note: "" };
+    const at = fixAt(device.id);
+    if (at !== undefined) device.fix = { date: iso(at), note: "" };
     // A trailing gap cannot establish that an outage continued to the end of the window.
     if (device.gaps?.some(gap => Date.parse(gap.end) === to)) device.onlineNow = true;
   }
   const groups = groupEvents(recorded.events);
   // Lights a wall switch cuts are diagnosed on their own, so their outages join no shared dropout or bridge.
-  const switchedEntities = new Set(opts.switched ?? []);
-  const switchedKeys = new Set([...groups].filter(([, events]) => events.some(event => switchedEntities.has(event.entityId)))
-    .map(([id]) => id));
+  const labelledEntities = labelled(wallSwitchLabel, "entity");
+  const labelledDevices = labelled(wallSwitchLabel, "device");
+  const switchedEntities = new Set([...opts.switched ?? [], ...labelledEntities]);
+  const switchedKeys = new Set([...groups].filter(([id, events]) => labelledDevices.has(id) ||
+    events.some(event => switchedEntities.has(event.entityId))).map(([id]) => id));
   const counted = input.devices.filter(device => !switchedKeys.has(device.id));
   const cut = input.devices.filter(device => switchedKeys.has(device.id)).map(({ bridge: _, ...device }) => device);
   // Diagnose the source as a whole before selecting a device so shared causes stay visible.
@@ -100,6 +123,7 @@ export function makeReport(history: History, from: number, to: number, opts: {
     .map(item => [item.id, item]));
   const fixtures = new Map(input.devices.map(item => [item.id, item]));
   const current = history.read(whole(now), now + 1);
+  current.events = current.events.filter(kept);
   const currentByEntity = new Map(current.events.map(event => [event.entityId, event]));
   const currentGroups = groupEvents([...currentByEntity.values()]);
   const ids = new Set([...fixtures.keys(), ...[...groups].filter(([, events]) => events.some(event => event.at >= from && event.at < to)).map(([id]) => id)]);
@@ -131,10 +155,11 @@ export function makeReport(history: History, from: number, to: number, opts: {
       return { from: iso(interval.start), to: iso(interval.end), availability: interval.availability,
         memberEntityIds: entities.map(entity => entity.entityId), evidenceEventIds: eventIds };
     });
-    const availability: Availability = !fresh || latest.length === 0 ? "unknown" :
-      latest.some(event => event.availability === "available") ? "available" :
-        latest.every(event => event.availability === "unavailable") ? "unavailable" : "unknown";
-    const switchedOff = switchedKeys.has(id) || [...members.keys()].some(entityId => switchedEntities.has(entityId));
+    // A device with a connectivity sensor is judged by it alone (#214), as in the diagnostic's input.
+    const availability: Availability = !fresh || latest.length === 0 ? "unknown" : aggregate(latest);
+    const switchedOff = switchedKeys.has(id) || labelledDevices.has(id) ||
+      [...members.keys()].some(entityId => switchedEntities.has(entityId));
+    const byLabel = labelledDevices.has(id) || [...members.keys()].some(entityId => labelledEntities.has(entityId));
     return { id, deviceId: [...members.values()].some(event => event.deviceId === id) ? id : null, switchedOff,
       bridgeDeviceId: sourceFixture?.bridge ?? null, entities,
       current: { availability, freshness: fresh && latest.some(event => event.origin !== "coverage_gap") ? "fresh" : "stale",
@@ -145,10 +170,21 @@ export function makeReport(history: History, from: number, to: number, opts: {
       bridgeLabel: null as string | null,
       behind: null as { deviceIds: string[]; outagesWithThem: number } | null,
       finding: result ? switchedOff ? { result, evidenceEventIds: [...evidence], cause: { kind: "switchedOff" }, countedDropouts: 0,
-        nextStep: "Marked as cut by a wall switch in the add-on’s options. Its outages are the switch being off, so they are not counted." } :
+        nextStep: "Marked as cut by a wall switch " + (byLabel ? "with the homecontrol_wall_switch label" : "in the add-on’s options") +
+          ". Its outages are the switch being off, so they are not counted." } :
         { result, evidenceEventIds: [...evidence], nextStep: nextStep(result.cause.kind),
           cause: result.cause as { kind: string }, countedDropouts: result.dropouts } : null,
-      comparison: marker === undefined ? null : comparison(intervals, marker, from, to, result?.fixOutcome),
+      autoMarkers: (automatic.get(id) ?? []).map(item => ({ at: iso(item.at), kind: item.kind, from: item.from, to: item.to,
+        previousDeviceId: item.previousDeviceId, automatic: true })),
+      // A question for the user, never applied by itself; none once it's marked as switched.
+      wallSwitch: !switchedOff && result?.wallSwitch ? result.wallSwitch : null,
+      comparison: (() => {
+        const at = fixAt(id);
+        if (at === undefined) return null;
+        const auto = marker === undefined ? automatic.get(id)?.at(-1) : undefined;
+        return { ...comparison(intervals, at, from, to, result?.fixOutcome),
+          automatic: auto ? { kind: auto.kind, from: auto.from, to: auto.to } : null };
+      })(),
     };
   });
   devices.sort((a, b) => Number(a.switchedOff) - Number(b.switchedOff) ||

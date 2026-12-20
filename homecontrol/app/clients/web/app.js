@@ -84,11 +84,14 @@ function showDetail(device) {
   } else {
     findings.append(element("p", "Not enough data yet. Availability will appear when the recorder has observations in this window."));
   }
+  if (askWallSwitch(device)) findings.append(wallSwitchQuestion(device));
   detail.append(findings);
 
   const compare = element("section");
   compare.append(element("h3", "Before and after a change"));
   const comparison = device.comparison;
+  if (comparison?.automatic) compare.append(element("p", "Marked automatically: " + autoText(comparison.automatic) + " · " +
+    new Date(comparison.markerAt).toLocaleString(), "muted"));
   if (comparison) {
     if (comparison.status === "compared") {
       for (const [label, side] of [["Before", comparison.before], ["After", comparison.after]]) {
@@ -104,6 +107,15 @@ function showDetail(device) {
   detail.append(compare);
 }
 
+function autoText(marker) {
+  switch (marker.kind) {
+    case "firmware": return "firmware updated" + (marker.from && marker.to ? " (" + marker.from + " → " + marker.to + ")" : "");
+    case "battery": return "battery changed" + (marker.from && marker.to ? " (" + marker.from + " % → " + marker.to + " %)" : "");
+    case "readded": return "paired again";
+    default: return "changed";
+  }
+}
+
 function dropoutText(device) {
   const { result, countedDropouts = result.dropouts } = device.finding;
   if (device.switchedOff) return "Cut by a wall switch · " + result.outages.length + (result.outages.length === 1 ? " time off" : " times off") + ", not counted";
@@ -115,6 +127,34 @@ function dropoutText(device) {
 }
 
 let selected;
+// "Is it on a wall switch?" (#166): asked, never applied. "No" is remembered in this browser.
+const wallSwitchKey = id => "homecontrol.wallSwitchNo." + id;
+function askWallSwitch(device) {
+  if (!device.wallSwitch) return false;
+  try { return localStorage.getItem(wallSwitchKey(device.id)) !== "1"; } catch { return true; }
+}
+function wallSwitchQuestion(device) {
+  const hour = value => String(value).padStart(2, "0");
+  const box = element("div", undefined, "question");
+  box.append(element("p", "Is it on a wall switch? It goes offline most days around " + hour(device.wallSwitch.fromHour) + "–" +
+    hour(device.wallSwitch.toHour) + " and comes back by itself, while its bridge and the rest of the home stay up."));
+  const answer = element("p", undefined, "muted");
+  const yes = element("button", "Yes");
+  yes.type = "button";
+  yes.addEventListener("click", () => {
+    answer.textContent = "Add " + device.entities.map(entity => entity.entityId).join(", ") +
+      " to the add-on's switched_lights option. Its outages are then shown as switched off, not as dropouts.";
+  });
+  const no = element("button", "No, don't ask again");
+  no.type = "button";
+  no.addEventListener("click", () => {
+    try { localStorage.setItem(wallSwitchKey(device.id), "1"); } catch {}
+    box.replaceChildren(element("p", "Noted. It stays in the ranking as it is.", "muted"));
+  });
+  box.append(yes, no, answer);
+  return box;
+}
+
 function render(data) {
   const devices = byId("devices");
   devices.replaceChildren();
@@ -136,7 +176,7 @@ function render(data) {
     button.setAttribute("aria-pressed", String(device.id === selected));
     const result = device.finding?.result;
     button.append(element("span", title(device)), element("strong", percent(result?.onlineFraction)),
-      element("span", result ? dropoutText(device) : "Not enough data"));
+      element("span", result ? dropoutText(device) + (askWallSwitch(device) ? " · on a wall switch?" : "") : "Not enough data"));
     button.addEventListener("click", () => {
       selected = device.id;
       for (const item of devices.children) item.setAttribute("aria-pressed", String(item === button));

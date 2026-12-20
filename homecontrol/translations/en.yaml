@@ -4,4 +4,4 @@ configuration:
     description: How many days of availability history to keep (1–3650). Older history is deleted.
   switched_lights:
     name: Lights cut by a wall switch
-    description: Entity IDs of lights whose power a wall or door switch cuts, for example light.hall_lamp. They are shown in the report but their outages are not counted as dropouts.
+    description: Entity IDs of lights whose power a wall or door switch cuts, for example light.hall_lamp. They are shown in the report but their outages are not counted as dropouts. The Home Assistant label homecontrol_wall_switch does the same.

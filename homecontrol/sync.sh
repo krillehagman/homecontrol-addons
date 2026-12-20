@@ -6,7 +6,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 app="$root/addons/homecontrol/app"
 files="core/home-assistant/config.ts core/home-assistant/connector.ts core/home-assistant/export.ts
-core/home-assistant/history.ts core/home-assistant/main.ts prototypes/diagnostic-ts/src/diagnostic.ts
+core/home-assistant/history.ts core/home-assistant/main.ts core/home-assistant/markers.ts prototypes/diagnostic-ts/src/diagnostic.ts
 clients/web/server.ts clients/web/report.ts clients/web/index.html clients/web/app.js clients/web/styles.css"
 status=0
 for f in $files; do

@@ -13,7 +13,24 @@ The recorder watches Home Assistant's state changes and keeps a private history 
 | Option | Default | Meaning |
 |---|---|---|
 | `retention_days` | 30 | How many days of history to keep (1–3650). Older history is deleted. |
-| `switched_lights` | none | Lights whose power a wall or door switch cuts, by entity ID (`light.hall_lamp`). Such a light goes unavailable whenever the switch is off. The report still shows it, at the end of the list, but its outages aren't counted as dropouts and don't join other devices' shared dropouts. |
+| `switched_lights` | none | Lights whose power a wall or door switch cuts, by entity ID (`light.hall_lamp`). Such a light goes unavailable whenever the switch is off. The report still shows it, at the end of the list, but its outages aren't counted as dropouts and don't join other devices' shared dropouts. The `homecontrol_wall_switch` label does the same (see Labels). |
+
+## Labels
+
+You can also set the recorder up with Home Assistant labels (**Settings → Areas, labels & zones → Labels**). Create a label with one of these names and put it on a device or on a single entity:
+
+| Label | On a device | On an entity |
+|---|---|---|
+| `homecontrol_wall_switch` | The device is cut by a wall switch: shown at the end of the report, its outages not counted as dropouts, as with `switched_lights`. | The same for the device the entity belongs to. |
+| `homecontrol_ignore` | The device is left out of the report, its counts and shared dropouts. | Only that entity is left out; the device is judged by its other entities. |
+
+A label named "HomeControl wall switch" works too: Home Assistant gives it the ID `homecontrol_wall_switch`. Adding or removing a label takes effect within seconds, without restarting the add-on. History is still recorded for labelled devices, so removing `homecontrol_ignore` brings a device back with its full history.
+
+## How a device is judged
+
+A device is available while any of its entities is. A device that has a connectivity sensor (a `binary_sensor` with the *connectivity* device class, such as Tado's *Connection state*) is judged by that sensor alone: off or unavailable means the device is offline. Cloud integrations keep a device's other entities available after it loses its connection, so without this its outages would go unseen.
+
+Devices behind a bridge or hub (Home Assistant's *connected via*) are listed right after it. When the bridge goes offline and takes them along, that counts once, under the bridge.
 
 ## Your data
 
@@ -26,3 +43,7 @@ Start the add-on and click **Open Web UI**. Enable **Show in sidebar** to keep t
 ```sh
 docker exec addon_<repository>_homecontrol node /app/addon.ts export 2026-11-01T00:00:00Z 2026-11-15T00:00:00Z
 ```
+
+## Security
+
+Found a security problem? Write to security@devitalsoftware.com. Please include the add-on version and what an attacker can do. We reply within 72 hours, and every version gets security fixes for at least five years after its release.

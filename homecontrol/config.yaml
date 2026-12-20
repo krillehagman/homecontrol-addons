@@ -1,5 +1,5 @@
 name: Home Control reliability recorder
-version: "0.3.0"
+version: "0.4.1"
 slug: homecontrol
 description: Records which devices drop offline, for the Home Control reliability report. Read-only.
 url: https://github.com/krillehagman/homecontrol-addons
